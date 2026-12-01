@@ -2035,10 +2035,20 @@ export default function App() {
   const [hiddenShared, setHiddenShared]   = useState(() => {
     try { return JSON.parse(localStorage.getItem("jmp_hidden_shared") || "[]"); } catch { return []; }
   });
+  // Bewaard in je account (user_metadata.hidden_shared) zodat web en telefoon
+  // hetzelfde tonen; localStorage is alleen de snelle cache.
+  useEffect(() => {
+    const remote = session?.user?.user_metadata?.hidden_shared;
+    if (Array.isArray(remote)) {
+      setHiddenShared(remote);
+      try { localStorage.setItem("jmp_hidden_shared", JSON.stringify(remote)); } catch {}
+    }
+  }, [session?.user?.id]);
   const toggleSharedVisible = (key) => {
     setHiddenShared(prev => {
       const next = prev.includes(key) ? prev.filter(k => k !== key) : [...prev, key];
       try { localStorage.setItem("jmp_hidden_shared", JSON.stringify(next)); } catch {}
+      supabase.auth.updateUser({ data: { hidden_shared: next } }).catch(() => {});
       return next;
     });
   };
@@ -2102,6 +2112,21 @@ export default function App() {
   const invitePerson = async () => {
     if (!inviteEmail.trim()) return;
     const email = inviteEmail.trim().toLowerCase();
+    // Heeft deze persoon mij al een verzoek gestuurd? Dan is uitnodigen gelijk
+    // accepteren: meteen een connectie met de gekozen lijsten en rechten.
+    const waiting = incomingShares.find(s => (s.owner_email || "").toLowerCase() === email);
+    if (waiting) {
+      await acceptInvitation(waiting);
+      const { data: mine } = await supabase.from("shares").select("id").eq("owner_id", session.user.id).eq("invited_email", waiting.owner_email).maybeSingle();
+      if (mine) {
+        await supabase.from("shares").update({ permission: invitePermission }).eq("id", mine.id);
+        const picked = ownListsForShare.filter(l => inviteLists.includes(l.id)).map(l => ({ id: l.id, label: l.label, color: l.color }));
+        if (picked.length) await setShareLists(mine.id, picked);
+      }
+      setInviteEmail(""); setInviteLists([]); setInvitePermission("view");
+      await reloadAll();
+      return;
+    }
     // Verzoek versturen (pending). Gekozen lijsten gaan mee en worden actief
     // zodra de ander accepteert.
     const { data: inserted } = await supabase.from("shares").insert({
@@ -2137,6 +2162,9 @@ export default function App() {
         owner_id: session.user.id, owner_email: session.user.email,
         invited_email: share.owner_email, permission: "view", status: "accepted",
       });
+    } else {
+      // Had ik deze persoon zelf ook al uitgenodigd? Dan staat die kant nu ook open.
+      await supabase.from("shares").update({ status: "accepted" }).in("id", existing.map(x => x.id));
     }
     setIncomingShares(s => s.filter(x => x.id !== share.id));
     await reloadAll();
@@ -2179,8 +2207,9 @@ export default function App() {
   const pmColor     = personModalEmail ? personColors[personModalEmail] : null;
   // Wat deze persoon met MIJ deelt (ontvangerskant): gedeelde lijsten + evt. agenda
   const pmIncomingLists   = personModalEmail ? sharedLists.filter(l => l.ownerEmail === personModalEmail) : [];
-  const pmIncomingOwnerId = pmIncomingLists[0]?.ownerId || (personModalEmail ? sharedEvents.find(e => e.ownerEmail === personModalEmail)?.ownerId : null);
-  const pmHasIncomingCal  = personModalEmail ? sharedEvents.some(e => e.ownerEmail === personModalEmail) : false;
+  const pmIncoming        = personModalEmail ? sharedWithMe.find(s => s.owner_email === personModalEmail) : null;
+  const pmIncomingOwnerId = pmIncoming?.owner_id || pmIncomingLists[0]?.ownerId || (personModalEmail ? sharedEvents.find(e => e.ownerEmail === personModalEmail)?.ownerId : null);
+  const pmHasIncomingCal  = !!pmIncoming?.share_calendar || (personModalEmail ? sharedEvents.some(e => e.ownerEmail === personModalEmail) : false);
 
   const generateApiKey = async () => {
     const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -2760,11 +2789,11 @@ export default function App() {
               </>
             )}
 
-            {/* Wat DEZE PERSOON met jou deelt (zichtbaarheid) */}
-            {(pmIncomingLists.length > 0 || pmHasIncomingCal) && (
+            {/* Wat JIJ van deze persoon wilt zien (ontvangerskant) */}
+            {(pmIncoming || pmIncomingLists.length > 0 || pmHasIncomingCal) && (
               <>
                 <div style={{ fontSize:11, color:"#6e6e73", fontWeight:600, letterSpacing:0.4, margin: pmOut ? "20px 0 8px" : "0 0 8px" }}>
-                  WAT {(personModalEmail||"").split("@")[0].toUpperCase()} MET JOU DEELT
+                  WAT JIJ VAN {(personModalEmail||"").split("@")[0].toUpperCase()} WILT ZIEN
                 </div>
                 {pmIncomingLists.map(l => {
                   const on = isSharedVisible(l.id);
@@ -2773,7 +2802,7 @@ export default function App() {
                       style={{ display:"flex", alignItems:"center", gap:10, padding:"9px 2px", borderBottom:"1px solid #2c2c2e", cursor:"pointer" }}>
                       <div style={{ width:9, height:9, borderRadius:"50%", background:l.color }} />
                       <div style={{ flex:1, color:"#f5f5f7", fontSize:13, overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap" }}>{l.label}</div>
-                      <span style={{ fontSize:16, color: on ? "#2563EB" : "#3a3a3c" }}>{on ? "👁" : "🚫"}</span>
+                      <div style={{ width:22, height:22, borderRadius:8, border:"2px solid "+(on?"#2563EB":"#3a3a3c"), background:on?"#2563EB":"transparent", display:"flex", alignItems:"center", justifyContent:"center", color:"#fff", fontSize:13 }}>{on?"✓":""}</div>
                     </div>
                   );
                 })}
@@ -2784,11 +2813,14 @@ export default function App() {
                       style={{ display:"flex", alignItems:"center", gap:10, padding:"9px 2px", borderBottom:"1px solid #2c2c2e", cursor:"pointer" }}>
                       <span style={{ fontSize:12 }}>📅</span>
                       <div style={{ flex:1, color:"#f5f5f7", fontSize:13 }}>Agenda (afspraken)</div>
-                      <span style={{ fontSize:16, color: on ? "#2563EB" : "#3a3a3c" }}>{on ? "👁" : "🚫"}</span>
+                      <div style={{ width:22, height:22, borderRadius:8, border:"2px solid "+(on?"#2563EB":"#3a3a3c"), background:on?"#2563EB":"transparent", display:"flex", alignItems:"center", justifyContent:"center", color:"#fff", fontSize:13 }}>{on?"✓":""}</div>
                     </div>
                   );
                 })()}
-                <div style={{ fontSize:12, color:"#6e6e73", marginTop:10, lineHeight:1.5 }}>Klik op het oog om iets voor jezelf te tonen of verbergen. Dit verandert niets voor de ander.</div>
+                {pmIncomingLists.length === 0 && !pmHasIncomingCal && (
+                  <div style={{ fontSize:12, color:"#76767b" }}>{(personModalEmail||"").split("@")[0]} deelt nog niks met je.</div>
+                )}
+                <div style={{ fontSize:12, color:"#6e6e73", marginTop:10, lineHeight:1.5 }}>Vink aan wat je wilt zien. Dit verandert niets voor de ander.</div>
               </>
             )}
 
