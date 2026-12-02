@@ -400,6 +400,32 @@ function TaskPanel({ tasks, setTasks, trash, setTrash, lists, setLists, sharedLi
   const [openNoteId, setOpenNoteId] = useState(null);
   const [noteValue, setNoteValue] = useState("");
   const [titleValue, setTitleValue] = useState("");
+  const [listPick, setListPick] = useState([]); // gekozen lijsten voor de open taak
+
+  // Taak in één of meer lijsten zetten (ook gedeelde lijsten met bewerkrechten).
+  // De taak blijft staan in een gekozen eigen lijst; elke andere gekozen lijst
+  // krijgt een losse kopie. Geen eigen lijst meer gekozen = de taak verhuist.
+  const placeTask = async (task, ids) => {
+    const dests = ids.map(id => [...lists, ...sharedLists].find(l => l.id === id)).filter(l => l && (!l.isShared || l.permission === "edit"));
+    if (!dests.length) return;
+    const dbList = (id) => parseSharedId(id)?.originalId || id;
+    const stay = dests.find(d => d.id === task.list) || dests.find(d => !d.isShared);
+    const rest = dests.filter(d => d !== stay);
+    for (const d of rest) {
+      const copy = await addTaskDB(d.isShared ? d.ownerId : userId, { ...task, id: undefined, list: dbList(d.id) });
+      if (!d.isShared && copy?.id) setTasks(ts => [...ts, { ...copy, list: d.id }]);
+    }
+    if (stay) {
+      if (stay.id !== task.list) {
+        setTasks(ts => ts.map(x => x.id === task.id ? { ...x, list: stay.id } : x));
+        await updateTaskDB({ ...task, list: stay.id });
+      }
+    } else {
+      setTasks(ts => ts.filter(x => x.id !== task.id));
+      await deleteTaskDB(task.id);
+    }
+  };
+  const togglePick = (id) => setListPick(cur => cur.includes(id) ? (cur.length > 1 ? cur.filter(x => x !== id) : cur) : [...cur, id]);
 
   // Gedeelde lijst tonen in de kleur van de persoon (zo zie je meteen van wie)
   const listColor = (l) => (l.isShared ? (PERSON_COLORS[personColors[l.ownerEmail]]?.dot || l.color) : l.color);
@@ -818,7 +844,7 @@ function TaskPanel({ tasks, setTasks, trash, setTrash, lists, setLists, sharedLi
                       <span aria-hidden="true" style={{ position:"absolute", right:0, top:3, bottom:3, width:1, background:"#e5e5ea", pointerEvents:"none" }} />
                       <button onClick={() => !isShared && completeDone(task.id)} style={{ width:15, height:15, borderRadius:"50%", cursor: isShared ? "default" : "pointer", border:"2px solid #d1d1d6", background:"transparent", flexShrink:0 }} />
                     </div>
-                    <div onClick={() => { if(!isShared) { const next = openNoteId===task.id ? null : task.id; setOpenNoteId(next); if(next) { setNoteValue(task.note||""); setTitleValue(task.title||""); } } }}
+                    <div onClick={() => { if(!isShared) { const next = openNoteId===task.id ? null : task.id; setOpenNoteId(next); if(next) { setNoteValue(task.note||""); setTitleValue(task.title||""); setListPick([task.list]); } } }}
                       style={{ flex:1, minWidth:COL.name, fontSize:13, color:"#1d1d1f", padding:"8px 10px", textDecoration: isFading ? "line-through" : "none", opacity: isFading ? 0.4 : 1, overflow: openNoteId===task.id ? "visible" : "hidden", textOverflow: openNoteId===task.id ? "clip" : "ellipsis", whiteSpace: openNoteId===task.id ? "normal" : "nowrap", cursor: isShared ? "default" : "pointer", ...cb, display:"flex", alignItems: openNoteId===task.id ? "flex-start" : "center", gap:5 }}>
                       <span style={{ display:"flex", flexDirection:"column", alignItems:"flex-start", gap:3, minWidth:0, overflow: openNoteId===task.id ? "visible" : "hidden" }}>
                         <span style={{ maxWidth:"100%", overflow: openNoteId===task.id ? "visible" : "hidden", textOverflow: openNoteId===task.id ? "clip" : "ellipsis", whiteSpace: openNoteId===task.id ? "normal" : "nowrap" }}>{task.title}</span>
@@ -880,7 +906,21 @@ function TaskPanel({ tasks, setTasks, trash, setTrash, lists, setLists, sharedLi
                           rows={2}
                           style={{ width:"100%", border:"1px solid #e5e5ea", borderRadius:8, padding:"6px 8px", fontSize:12, outline:"none", resize:"none", color:"#424245", background:"#fff", fontFamily:'var(--font-sans)', boxSizing:"border-box", display:"block" }}
                         />
-                        <button onClick={() => { const nt = titleValue.trim(); setTasks(t => t.map(x => { if (x.id!==task.id) return x; const u={...x, note:noteValue, title: nt || x.title}; updateTaskDB(u); return u; })); setOpenNoteId(null); }}
+                        <div style={{ fontSize:11, color:"#86868b", fontWeight:600, margin:"8px 0 4px" }}>Lijsten (meer aanvinken = kopie in elke lijst)</div>
+                        <div style={{ display:"flex", flexWrap:"wrap", gap:5 }}>
+                          {[...lists, ...sharedLists.filter(l => l.permission === "edit")].map(l => {
+                            const on = listPick.includes(l.id);
+                            return (
+                              <button key={l.id} type="button" role="checkbox" aria-checked={on} onClick={() => togglePick(l.id)}
+                                style={{ display:"flex", alignItems:"center", gap:5, border:"1px solid "+(on?"#2563EB":"#e5e5ea"), background:on?"#eff4ff":"#fff", color:"#1d1d1f", borderRadius:8, padding:"3px 8px", fontSize:12, cursor:"pointer" }}>
+                                <span style={{ width:8, height:8, borderRadius:"50%", background:listColor(l) }} />
+                                {l.label}{l.isShared ? ` (${(l.ownerEmail||"").split("@")[0]})` : ""}
+                                {on && <span style={{ color:"#2563EB", fontWeight:700 }}>✓</span>}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <button onClick={async () => { const nt = titleValue.trim(); const u = { ...task, note:noteValue, title: nt || task.title }; setTasks(t => t.map(x => x.id===task.id ? { ...x, note:u.note, title:u.title } : x)); setOpenNoteId(null); await updateTaskDB(u); if (listPick.length !== 1 || listPick[0] !== task.list) await placeTask(u, listPick); }}
                           style={{ marginTop:5, background:"#2563EB", color:"#fff", border:"none", borderRadius:8, padding:"3px 10px", fontSize:12, fontWeight:600, cursor:"pointer" }}>
                           {t(lang, 'save')}
                         </button>
